@@ -14,6 +14,8 @@ import { writePsd } from 'ag-psd'
 
 import { parseTemplate, buildScene, suggestSlots } from '../src/core/psd.js'
 import { inspectTemplate, renderBatch } from '../src/server.js'
+import { applyTextOverrides } from '../src/core/text.js'
+import { inkBounds } from '../src/core/calibrate.js'
 
 // Importing src/server.js installs the ag-psd/@napi-rs canvas factory.
 
@@ -161,6 +163,91 @@ function buildShadowStealPsd() {
   })
 }
 
+// Issue regression: a layer mask only stores a channel inside its own rect.
+// Everything outside that rect follows the mask's default colour (255 keeps the
+// layer, 0 erases it) — stamping the channel straight on with `destination-in`
+// erased the rest of the layer instead.
+function buildMaskPsd() {
+  return writePsd({
+    width: 800,
+    height: 800,
+    children: [
+      { name: '背景', left: 0, top: 0, right: 800, bottom: 800, canvas: fillCanvas(800, 800, '#cccccc') },
+      {
+        // Channel covers the right half; default 255 keeps the left half.
+        name: '保留层',
+        left: 100,
+        top: 100,
+        right: 300,
+        bottom: 300,
+        canvas: fillCanvas(200, 200, '#ff0000'),
+        mask: {
+          left: 200,
+          top: 100,
+          right: 300,
+          bottom: 300,
+          defaultColor: 255,
+          positionRelativeToLayer: false,
+          canvas: fillCanvas(100, 200, '#ffffff'),
+        },
+      },
+      {
+        // Channel covers the left half; default 0 erases everything else.
+        name: '擦除层',
+        left: 400,
+        top: 100,
+        right: 600,
+        bottom: 300,
+        canvas: fillCanvas(200, 200, '#00aa00'),
+        mask: {
+          left: 400,
+          top: 100,
+          right: 500,
+          bottom: 300,
+          defaultColor: 0,
+          positionRelativeToLayer: false,
+          canvas: fillCanvas(100, 200, '#ffffff'),
+        },
+      },
+      { name: '商品位', left: 260, top: 430, right: 540, bottom: 610, canvas: fillCanvas(280, 180, '#0000cc') },
+    ],
+  })
+}
+
+// Issue regression: vector masks were parsed but never rasterized, so a layer
+// masked to a shape rendered as its full bounding box.
+function buildVectorMaskPsd() {
+  const knot = (x, y) => ({ linked: true, points: [x, y, x, y, x, y] })
+  return writePsd({
+    width: 800,
+    height: 800,
+    children: [
+      { name: '背景', left: 0, top: 0, right: 800, bottom: 800, canvas: fillCanvas(800, 800, '#cccccc') },
+      {
+        name: '矢量遮罩',
+        left: 100,
+        top: 400,
+        right: 300,
+        bottom: 600,
+        canvas: fillCanvas(200, 200, '#ff8800'),
+        // Path covers the left half only.
+        vectorMask: {
+          invert: false,
+          fillStartsWithAllPixels: false,
+          paths: [
+            {
+              open: false,
+              fillRule: 'non-zero',
+              knots: [knot(100, 400), knot(200, 400), knot(200, 600), knot(100, 600)],
+            },
+          ],
+        },
+      },
+      { name: '商品位', left: 260, top: 430, right: 540, bottom: 610, canvas: fillCanvas(280, 180, '#0000cc') },
+    ],
+  })
+}
+
 async function parseFixture(cwd, name) {
   return parseTemplate({
     name,
@@ -177,6 +264,8 @@ async function main() {
   await fs.writeFile(path.join(cwd, 'fixture.psd'), Buffer.from(buildFixturePsd()))
   await fs.writeFile(path.join(cwd, 'zorder.psd'), Buffer.from(buildZOrderPsd()))
   await fs.writeFile(path.join(cwd, 'shadow-steal.psd'), Buffer.from(buildShadowStealPsd()))
+  await fs.writeFile(path.join(cwd, 'mask.psd'), Buffer.from(buildMaskPsd()))
+  await fs.writeFile(path.join(cwd, 'vector-mask.psd'), Buffer.from(buildVectorMaskPsd()))
   await fs.writeFile(path.join(cwd, 'sku.png'), await sku.encode('png'))
 
   try {
@@ -291,6 +380,61 @@ async function main() {
     assert.equal(slotB.rect.y, 230)
     assert.equal(slotB.rect.w, 282)
     assert.equal(slotB.rect.h, 382)
+
+    // --- regression: a run can ride above the baseline (superscript) --------
+    const plainDoc = await parseFixture(cwd, 'fixture.psd')
+    applyTextOverrides(plainDoc, [{ layer: '价格', value: '16.80' }], () => true)
+    const plainLeaf = plainDoc.leaves.find((leaf) => leaf.name === '价格')
+    const liftDoc = await parseFixture(cwd, 'fixture.psd')
+    applyTextOverrides(
+      liftDoc,
+      [{ layer: '价格', value: '16.80', runs: [{ len: 2, dy: -8 }, { len: 3 }] }],
+      () => true,
+    )
+    const liftLeaf = liftDoc.leaves.find((leaf) => leaf.name === '价格')
+    const plainInk = inkBounds(plainLeaf.canvas)
+    const liftInk = inkBounds(liftLeaf.canvas)
+    assert.ok(plainInk && liftInk, 'both renders have ink')
+    const grew = (liftInk[3] - liftInk[1]) - (plainInk[3] - plainInk[1])
+    assert.ok(grew > 5 && grew < 11, `per-run dy lifts one segment (height +${grew}px)`)
+
+    // --- regression: minPx never enlarges the copy -------------------------
+    const fitDoc = await parseFixture(cwd, 'fixture.psd')
+    applyTextOverrides(fitDoc, [{ layer: '价格', value: '16.80', fitWidth: 10, minPx: 100000 }], () => true)
+    const fitLeaf = fitDoc.leaves.find((leaf) => leaf.name === '价格')
+    const fitInk = inkBounds(fitLeaf.canvas)
+    const plainWidth = plainInk[2] - plainInk[0]
+    const fitWidthInk = fitInk[2] - fitInk[0]
+    assert.ok(
+      fitWidthInk <= plainWidth * 1.05,
+      `a minimum size does not blow the copy up (${fitWidthInk}px vs ${plainWidth}px)`,
+    )
+
+
+    // --- regression: a vector mask clips the layer to its path --------------
+    const vectorDoc = await parseFixture(cwd, 'vector-mask.psd')
+    vectorDoc.slots = new Set()
+    const vectorCtx = buildScene(vectorDoc).parts[0].canvas.getContext('2d')
+    const pathInside = vectorCtx.getImageData(150, 500, 1, 1).data
+    assert.ok(pathInside[0] > 240 && pathInside[1] > 120 && pathInside[1] < 160, 'vector mask keeps the path interior')
+    const pathOutside = vectorCtx.getImageData(250, 520, 1, 1).data
+    assert.ok(
+      Math.abs(pathOutside[0] - 204) < 4 && Math.abs(pathOutside[1] - 204) < 4,
+      'vector mask clips the layer to the path',
+    )
+
+    // --- regression: mask channel outside its rect uses the default colour --
+    const maskDoc = await parseFixture(cwd, 'mask.psd')
+    maskDoc.slots = new Set()
+    const maskCanvas = buildScene(maskDoc).parts[0].canvas
+    const maskCtx = maskCanvas.getContext('2d')
+    const kept = maskCtx.getImageData(150, 150, 1, 1).data
+    assert.ok(kept[0] > 240 && kept[1] < 20, 'layer keeps pixels the mask channel does not cover')
+    const erased = maskCtx.getImageData(550, 150, 1, 1).data
+    assert.ok(
+      Math.abs(erased[0] - 204) < 4 && Math.abs(erased[1] - 204) < 4,
+      'a black default erases pixels the mask channel does not cover',
+    )
 
     console.log('smoke test passed')
   } finally {
