@@ -291,7 +291,8 @@ failed, 1 on bad input. A job spec:
 - If a listed slot or any source file is missing, that job fails instead of rendering with the template's original art.
 - `images[].layer` may be a layer or a group (a group uses the union of its layers); `rect` gives coordinates directly.
 - The output file name is `name` with only path-unsafe characters replaced (dots such as `19.9` are kept); duplicates in a batch get `-2`, `-3`.
-- `runs` restyle the copy from its first character in order; fields left out keep the template style. `size` is pt, `sizePx` is px.
+- `runs` restyle the copy from its first character in order; fields left out keep the template style. `size` is pt, `sizePx` is px, `dy` nudges one segment vertically (px, negative lifts it — superscripts and corner marks).
+- `minPx` is a floor for shrinking only; it never enlarges the copy. If the floor still overflows, the text keeps the floor and overflows — read `text[].box` and adjust the copy or the box width.
 - `defaults` is merged under every job: text by layer, `show`/`hide`/`images` appended, other fields replaced by the job.
 - Each job result reports `text[].box` (ink after redraw) next to `original`, and `images[].box` next to `target`, so overflow and overlap can be checked from numbers before looking with `view`.
 

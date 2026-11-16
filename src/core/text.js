@@ -556,9 +556,15 @@ export function synthesizeTextLeaf(leaf, base, override, hasFont) {
     const minPx = effective.minPx > 0 ? effective.minPx : 1
     let scale = effective.fitWidth / maxW
     const smallest = Math.min(...perLine.flatMap((segments) => segments.map((segment) => segment.px)))
-    if (smallest * scale < minPx) scale = minPx / smallest
+    // A minimum size never enlarges the copy: without the clamp a `minPx`
+    // above the fitted size multiplied the text up (a 96px headline rendered at
+    // 2.1x) instead of just refusing to shrink.
+    if (smallest * scale < minPx) scale = Math.min(1, minPx / smallest)
     for (const segments of perLine) {
-      for (const segment of segments) segment.px = Math.max(minPx, segment.px * scale)
+      for (const segment of segments) {
+        const original = segment.px
+        segment.px = Math.min(original, Math.max(minPx, original * scale))
+      }
     }
     widths = perLine.map((segments) => measureSegments(scratch, segments))
     maxW = Math.max(1, ...widths)
