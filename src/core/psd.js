@@ -146,11 +146,23 @@ function buildTree(psd) {
         height,
         canvas: node.canvas,
         mask:
-          node.mask && node.mask.canvas
+          node.mask && node.mask.canvas && !node.mask.disabled
             ? {
                 canvas: node.mask.canvas,
                 left: node.mask.left ?? node.left ?? 0,
                 top: node.mask.top ?? node.top ?? 0,
+                // Photoshop only stores the channel inside its own rect. Pixels
+                // the channel does not cover show this colour: 255 keeps the
+                // layer, 0 erases it.
+                defaultColor: node.mask.defaultColor ?? 255,
+              }
+            : null,
+        vectorMask:
+          node.vectorMask && node.vectorMask.paths && !node.vectorMask.disable
+            ? {
+                paths: node.vectorMask.paths,
+                invert: !!node.vectorMask.invert,
+                fillStartsWithAllPixels: !!node.vectorMask.fillStartsWithAllPixels,
               }
             : null,
         opacity: inheritedOpacity * (node.opacity ?? 1),
@@ -347,6 +359,115 @@ function maskAlphaCanvas(maskCanvas) {
   return canvas
 }
 
+/**
+ * A layer's mask as a canvas the size of the layer.
+ *
+ * A layer can carry a raster mask, a vector mask, or both; Photoshop multiplies
+ * them. The raster channel only covers its own rect and everything outside that
+ * rect follows the mask's default colour — stamping the channel straight onto
+ * the layer with `destination-in` treated the uncovered rest as erased, which
+ * cut a grey panel's top band off and clipped a shelf rail at the mask's left
+ * edge.
+ */
+function layerMaskCanvas(leaf) {
+  const { width, height } = leaf
+  const out = makeCanvas(width, height)
+  const ctx = out.getContext('2d')
+  let painted = false
+
+  if (leaf.mask) {
+    const { canvas, left, top, defaultColor } = leaf.mask
+    const keep = (defaultColor ?? 255) >= 128
+    if (keep) {
+      ctx.fillStyle = '#ffffff'
+      ctx.fillRect(0, 0, width, height)
+    }
+    const alpha = maskAlphaCanvas(canvas)
+    const dx = left - leaf.left
+    const dy = top - leaf.top
+    if (keep) {
+      // Punch the channel's rect out of the "keep everything" base first, so the
+      // coverage below replaces it instead of adding to it.
+      ctx.save()
+      ctx.globalCompositeOperation = 'destination-out'
+      ctx.fillRect(dx, dy, alpha.width, alpha.height)
+      ctx.restore()
+    }
+    ctx.drawImage(alpha, dx, dy)
+    painted = true
+  }
+
+  if (leaf.vectorMask) {
+    const coverage = vectorMaskCanvas(leaf)
+    if (painted) {
+      ctx.save()
+      ctx.globalCompositeOperation = 'destination-in'
+      ctx.drawImage(coverage, 0, 0)
+      ctx.restore()
+    } else {
+      ctx.drawImage(coverage, 0, 0)
+    }
+  }
+
+  return out
+}
+
+/** Rasterize a layer's vector mask (Bezier paths in document coordinates). */
+function vectorMaskCanvas(leaf) {
+  const { width, height } = leaf
+  const { paths, invert, fillStartsWithAllPixels } = leaf.vectorMask
+  const canvas = makeCanvas(width, height)
+  const ctx = canvas.getContext('2d')
+  if (fillStartsWithAllPixels) {
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, width, height)
+    ctx.globalCompositeOperation = 'destination-out'
+  }
+  ctx.save()
+  ctx.translate(-leaf.left, -leaf.top)
+  for (const path of paths) {
+    // Overlapping sub-paths either add to or subtract from the coverage.
+    ctx.globalCompositeOperation =
+      path.operation === 'subtract' ? 'destination-out' : 'source-over'
+    if (!tracePath(ctx, path)) continue
+    ctx.fillStyle = '#ffffff'
+    ctx.fill(path.fillRule === 'non-zero' ? 'nonzero' : 'evenodd')
+  }
+  ctx.restore()
+  ctx.globalCompositeOperation = 'source-over'
+  if (invert) {
+    ctx.save()
+    ctx.globalCompositeOperation = 'destination-out'
+    ctx.fillStyle = '#000000'
+    ctx.fillRect(0, 0, width, height)
+    ctx.restore()
+  }
+  return canvas
+}
+
+/**
+ * Trace one ag-psd BezierPath onto the context. Knot points are packed as
+ * [in.x, in.y, out.x, out.y, anchor.x, anchor.y] in document coordinates.
+ */
+function tracePath(ctx, path) {
+  const knots = path.knots || []
+  if (knots.length === 0) return false
+  const first = knots[0].points
+  ctx.beginPath()
+  ctx.moveTo(first[4], first[5])
+  for (let index = 1; index < knots.length; index += 1) {
+    const previous = knots[index - 1].points
+    const current = knots[index].points
+    ctx.bezierCurveTo(previous[2], previous[3], current[0], current[1], current[4], current[5])
+  }
+  if (!path.open) {
+    const last = knots[knots.length - 1].points
+    ctx.bezierCurveTo(last[2], last[3], first[0], first[1], first[4], first[5])
+    ctx.closePath()
+  }
+  return true
+}
+
 function silhouette(layer, color) {
   const canvas = makeCanvas(layer.width, layer.height)
   const ctx = canvas.getContext('2d')
@@ -379,13 +500,9 @@ function composeLeaf(leaf, previous) {
   const ctx = base.getContext('2d')
   ctx.drawImage(leaf.canvas, 0, 0)
 
-  if (leaf.mask) {
+  if (leaf.mask || leaf.vectorMask) {
     ctx.globalCompositeOperation = 'destination-in'
-    ctx.drawImage(
-      maskAlphaCanvas(leaf.mask.canvas),
-      leaf.mask.left - leaf.left,
-      leaf.mask.top - leaf.top,
-    )
+    ctx.drawImage(layerMaskCanvas(leaf), 0, 0)
     ctx.globalCompositeOperation = 'source-over'
   }
   if (leaf.clipping && previous) {
