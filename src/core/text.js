@@ -258,6 +258,7 @@ function sameStyle(a, b) {
     a.weight === b.weight &&
     a.size === b.size &&
     a.tracking === b.tracking &&
+    (a.dy || 0) === (b.dy || 0) &&
     a.color[0] === b.color[0] &&
     a.color[1] === b.color[1] &&
     a.color[2] === b.color[2]
@@ -377,6 +378,10 @@ export function mergeTextOverride(base, override = {}, pxPerPt = 0) {
       const size = sizeOf(row, pxPerPt)
       if (size != null) patch.size = size
       if (row.tracking != null) patch.tracking = Number(row.tracking)
+      // Per-run baseline shift, in canvas px: negative lifts the segment (a
+      // superscript), positive lowers it. The layer-level `dy` moves the whole
+      // block instead.
+      if (row.dy != null) patch.dy = Number(row.dy) || 0
       if (row.color != null) {
         const parsed = parseColor(row.color)
         if (parsed) patch.color = parsed
@@ -431,6 +436,7 @@ function segmentsOf(chars, pxPerPt) {
       last.weight === style.weight &&
       Math.abs(last.px - px) < 0.01 &&
       last.tracking === style.tracking &&
+      (last.dy || 0) === (style.dy || 0) &&
       last.color[0] === style.color[0] &&
       last.color[1] === style.color[1] &&
       last.color[2] === style.color[2]
@@ -444,6 +450,7 @@ function segmentsOf(chars, pxPerPt) {
       weight: style.weight,
       px,
       tracking: style.tracking || 0,
+      dy: Number(style.dy) || 0,
       color: style.color,
     })
   }
@@ -468,7 +475,7 @@ function drawSegments(ctx, segments, x, baseline) {
     ctx.font = fontString(segment)
     ctx.fillStyle = cssColor(segment.color)
     applyTracking(ctx, segment)
-    ctx.fillText(segment.text, cursor, baseline)
+    ctx.fillText(segment.text, cursor, baseline + (segment.dy || 0))
     const trackPx = (segment.tracking / 1000) * segment.px
     cursor += ctx.measureText(segment.text).width + Math.max(0, segment.text.length) * trackPx
   }
@@ -565,7 +572,12 @@ export function synthesizeTextLeaf(leaf, base, override, hasFont) {
     const size = Math.max(1, ...segments.map((segment) => segment.px))
     return fixedLeading >= size ? fixedLeading : size * 1.2
   })
-  const totalH = lineHeights.reduce((sum, height) => sum + height, 0)
+  // Runs can ride above or below the line (superscripts): grow the block so the
+  // lifted part is not cropped and start drawing below the highest lift.
+  const shifts = perLine.flatMap((segments) => segments.map((segment) => segment.dy || 0))
+  const lift = Math.max(0, -Math.min(0, ...shifts))
+  const drop = Math.max(0, Math.max(0, ...shifts))
+  const totalH = lineHeights.reduce((sum, height) => sum + height, 0) + lift + drop
   const maxPx = Math.max(1, ...perLine.flatMap((segments) => segments.map((segment) => segment.px)))
   const pad = Math.ceil(maxPx * 0.25) + 2
 
@@ -574,7 +586,7 @@ export function synthesizeTextLeaf(leaf, base, override, hasFont) {
   ctx.textBaseline = 'alphabetic'
   ctx.textAlign = 'left'
 
-  let top = pad
+  let top = pad + lift
   for (let index = 0; index < perLine.length; index += 1) {
     const segments = perLine[index]
     const lineHeight = lineHeights[index]
