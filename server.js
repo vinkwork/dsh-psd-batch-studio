@@ -16575,7 +16575,7 @@ function pxPerPtOf(base, rasterHeight) {
   return rasterHeight > 0 ? rasterHeight / (lines * maxPt * 1.2) : 1;
 }
 function sameStyle(a, b) {
-  return a.family === b.family && a.weight === b.weight && a.size === b.size && a.tracking === b.tracking && a.color[0] === b.color[0] && a.color[1] === b.color[1] && a.color[2] === b.color[2];
+  return a.family === b.family && a.weight === b.weight && a.size === b.size && a.tracking === b.tracking && (a.dy || 0) === (b.dy || 0) && a.color[0] === b.color[0] && a.color[1] === b.color[1] && a.color[2] === b.color[2];
 }
 function compressRuns(chars) {
   const runs = [];
@@ -16651,6 +16651,7 @@ function mergeTextOverride(base, override = {}, pxPerPt = 0) {
       const size2 = sizeOf(row, pxPerPt);
       if (size2 != null) patch2.size = size2;
       if (row.tracking != null) patch2.tracking = Number(row.tracking);
+      if (row.dy != null) patch2.dy = Number(row.dy) || 0;
       if (row.color != null) {
         const parsed = parseColor(row.color);
         if (parsed) patch2.color = parsed;
@@ -16691,7 +16692,7 @@ function segmentsOf(chars, pxPerPt) {
   for (const style of chars) {
     const px = Math.max(1, style.size * pxPerPt);
     const last = out[out.length - 1];
-    if (last && last.family === style.family && last.weight === style.weight && Math.abs(last.px - px) < 0.01 && last.tracking === style.tracking && last.color[0] === style.color[0] && last.color[1] === style.color[1] && last.color[2] === style.color[2]) {
+    if (last && last.family === style.family && last.weight === style.weight && Math.abs(last.px - px) < 0.01 && last.tracking === style.tracking && (last.dy || 0) === (style.dy || 0) && last.color[0] === style.color[0] && last.color[1] === style.color[1] && last.color[2] === style.color[2]) {
       last.text += style.ch;
       continue;
     }
@@ -16701,6 +16702,7 @@ function segmentsOf(chars, pxPerPt) {
       weight: style.weight,
       px,
       tracking: style.tracking || 0,
+      dy: Number(style.dy) || 0,
       color: style.color
     });
   }
@@ -16721,7 +16723,7 @@ function drawSegments(ctx, segments, x, baseline) {
     ctx.font = fontString(segment);
     ctx.fillStyle = cssColor(segment.color);
     applyTracking(ctx, segment);
-    ctx.fillText(segment.text, cursor, baseline);
+    ctx.fillText(segment.text, cursor, baseline + (segment.dy || 0));
     const trackPx = segment.tracking / 1e3 * segment.px;
     cursor += ctx.measureText(segment.text).width + Math.max(0, segment.text.length) * trackPx;
   }
@@ -16781,9 +16783,12 @@ function synthesizeTextLeaf(leaf, base, override, hasFont2) {
     const minPx = effective.minPx > 0 ? effective.minPx : 1;
     let scale = effective.fitWidth / maxW;
     const smallest = Math.min(...perLine.flatMap((segments) => segments.map((segment) => segment.px)));
-    if (smallest * scale < minPx) scale = minPx / smallest;
+    if (smallest * scale < minPx) scale = Math.min(1, minPx / smallest);
     for (const segments of perLine) {
-      for (const segment of segments) segment.px = Math.max(minPx, segment.px * scale);
+      for (const segment of segments) {
+        const original = segment.px;
+        segment.px = Math.min(original, Math.max(minPx, original * scale));
+      }
     }
     widths = perLine.map((segments) => measureSegments(scratch, segments));
     maxW = Math.max(1, ...widths);
@@ -16793,14 +16798,17 @@ function synthesizeTextLeaf(leaf, base, override, hasFont2) {
     const size = Math.max(1, ...segments.map((segment) => segment.px));
     return fixedLeading >= size ? fixedLeading : size * 1.2;
   });
-  const totalH = lineHeights.reduce((sum, height) => sum + height, 0);
+  const shifts = perLine.flatMap((segments) => segments.map((segment) => segment.dy || 0));
+  const lift = Math.max(0, -Math.min(0, ...shifts));
+  const drop = Math.max(0, Math.max(0, ...shifts));
+  const totalH = lineHeights.reduce((sum, height) => sum + height, 0) + lift + drop;
   const maxPx = Math.max(1, ...perLine.flatMap((segments) => segments.map((segment) => segment.px)));
   const pad = Math.ceil(maxPx * 0.25) + 2;
   let canvas = createCanvas(Math.max(1, Math.ceil(maxW) + pad * 2), Math.max(1, Math.ceil(totalH) + pad * 2));
   const ctx = canvas.getContext("2d");
   ctx.textBaseline = "alphabetic";
   ctx.textAlign = "left";
-  let top = pad;
+  let top = pad + lift;
   for (let index = 0; index < perLine.length; index += 1) {
     const segments = perLine[index];
     const lineHeight = lineHeights[index];
@@ -17043,10 +17051,19 @@ function buildTree(psd) {
         width,
         height,
         canvas: node.canvas,
-        mask: node.mask && node.mask.canvas ? {
+        mask: node.mask && node.mask.canvas && !node.mask.disabled ? {
           canvas: node.mask.canvas,
           left: node.mask.left ?? node.left ?? 0,
-          top: node.mask.top ?? node.top ?? 0
+          top: node.mask.top ?? node.top ?? 0,
+          // Photoshop only stores the channel inside its own rect. Pixels
+          // the channel does not cover show this colour: 255 keeps the
+          // layer, 0 erases it.
+          defaultColor: node.mask.defaultColor ?? 255
+        } : null,
+        vectorMask: node.vectorMask && node.vectorMask.paths && !node.vectorMask.disable ? {
+          paths: node.vectorMask.paths,
+          invert: !!node.vectorMask.invert,
+          fillStartsWithAllPixels: !!node.vectorMask.fillStartsWithAllPixels
         } : null,
         opacity: inheritedOpacity * (node.opacity ?? 1),
         blendMode: node.blendMode || "normal",
@@ -17207,6 +17224,90 @@ function maskAlphaCanvas(maskCanvas) {
   maskCache.set(maskCanvas, canvas);
   return canvas;
 }
+function layerMaskCanvas(leaf) {
+  const { width, height } = leaf;
+  const out = makeCanvas(width, height);
+  const ctx = out.getContext("2d");
+  let painted = false;
+  if (leaf.mask) {
+    const { canvas, left, top, defaultColor } = leaf.mask;
+    const keep = (defaultColor ?? 255) >= 128;
+    if (keep) {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+    }
+    const alpha = maskAlphaCanvas(canvas);
+    const dx = left - leaf.left;
+    const dy = top - leaf.top;
+    if (keep) {
+      ctx.save();
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.fillRect(dx, dy, alpha.width, alpha.height);
+      ctx.restore();
+    }
+    ctx.drawImage(alpha, dx, dy);
+    painted = true;
+  }
+  if (leaf.vectorMask) {
+    const coverage = vectorMaskCanvas(leaf);
+    if (painted) {
+      ctx.save();
+      ctx.globalCompositeOperation = "destination-in";
+      ctx.drawImage(coverage, 0, 0);
+      ctx.restore();
+    } else {
+      ctx.drawImage(coverage, 0, 0);
+    }
+  }
+  return out;
+}
+function vectorMaskCanvas(leaf) {
+  const { width, height } = leaf;
+  const { paths, invert, fillStartsWithAllPixels } = leaf.vectorMask;
+  const canvas = makeCanvas(width, height);
+  const ctx = canvas.getContext("2d");
+  if (fillStartsWithAllPixels) {
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+    ctx.globalCompositeOperation = "destination-out";
+  }
+  ctx.save();
+  ctx.translate(-leaf.left, -leaf.top);
+  for (const path3 of paths) {
+    ctx.globalCompositeOperation = path3.operation === "subtract" ? "destination-out" : "source-over";
+    if (!tracePath(ctx, path3)) continue;
+    ctx.fillStyle = "#ffffff";
+    ctx.fill(path3.fillRule === "non-zero" ? "nonzero" : "evenodd");
+  }
+  ctx.restore();
+  ctx.globalCompositeOperation = "source-over";
+  if (invert) {
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+  return canvas;
+}
+function tracePath(ctx, path3) {
+  const knots = path3.knots || [];
+  if (knots.length === 0) return false;
+  const first = knots[0].points;
+  ctx.beginPath();
+  ctx.moveTo(first[4], first[5]);
+  for (let index = 1; index < knots.length; index += 1) {
+    const previous = knots[index - 1].points;
+    const current = knots[index].points;
+    ctx.bezierCurveTo(previous[2], previous[3], current[0], current[1], current[4], current[5]);
+  }
+  if (!path3.open) {
+    const last = knots[knots.length - 1].points;
+    ctx.bezierCurveTo(last[2], last[3], first[0], first[1], first[4], first[5]);
+    ctx.closePath();
+  }
+  return true;
+}
 function silhouette(layer, color) {
   const canvas = makeCanvas(layer.width, layer.height);
   const ctx = canvas.getContext("2d");
@@ -17232,13 +17333,9 @@ function composeLeaf(leaf, previous) {
   const base = makeCanvas(leaf.width, leaf.height);
   const ctx = base.getContext("2d");
   ctx.drawImage(leaf.canvas, 0, 0);
-  if (leaf.mask) {
+  if (leaf.mask || leaf.vectorMask) {
     ctx.globalCompositeOperation = "destination-in";
-    ctx.drawImage(
-      maskAlphaCanvas(leaf.mask.canvas),
-      leaf.mask.left - leaf.left,
-      leaf.mask.top - leaf.top
-    );
+    ctx.drawImage(layerMaskCanvas(leaf), 0, 0);
     ctx.globalCompositeOperation = "source-over";
   }
   if (leaf.clipping && previous) {
